@@ -290,6 +290,124 @@ Fachada única para la UI. Crea de forma **perezosa** embedder, índice y `RagPi
 1. splitter respeta tamaño y solapamiento; 2. splitter rechaza overlap inválido; 3. VectorStore guarda/carga/busca (`k` > nº de chunks devuelve todos); 4. `delete` elimina el índice y es idempotente; 5. `load` sin índice → `FileNotFoundError`; 6. `collect_pdfs` valida carpeta inexistente/sin PDF; 7. `ingest` omite un PDF roto y falla si ninguno tiene texto (usa un embedder falso, sin modelo real); 8. `RagPipeline` arma el prompt con contexto e historial (LLM y embedder falsos); 9. `RagPipeline` rechaza pregunta vacía; 10. `render_prompt` conserva placeholders desconocidos y soporta llaves en el contexto.
 Las pruebas de UI se hacen con `QT_QPA_PLATFORM=offscreen`.
 
+### 5.16 Guía visual de la GUI (cómo debe quedar la réplica)
+
+Los textos, el orden y los nombres de abajo son **obligatorios**. Los bocetos son orientativos (distribución, no píxeles). Toda la UI está en español, usa el estilo nativo de Qt en Windows y ninguna operación larga corre en el hilo de la interfaz (siempre `TaskThread`).
+
+#### Ventana 1 — Principal (`MainWindow`, 900×680, título `RagChat <versión>`)
+
+```
+┌─ RagChat 1.0.0 ────────────────────────────────────────────────┐
+│ Documentos… │ Documentos procesados │ Configuración… │ Registro │ Nueva conversación │  ← barra de menú (acciones directas, sin submenús)
+├────────────────────────────────────────────────────────────────┤
+│  Tú                                                            │
+│  ¿Cuántos días de vacaciones hay?                (azul)        │
+│                                                                │
+│  RagChat                                                       │
+│  Según el documento… (respuesta)                 (verde)       │  ← área de chat (QTextBrowser, solo lectura)
+│  Referencias:                                                  │
+│  • politicas.pdf — página 3                                    │
+│  ⏱ 2.4 s                                                       │
+│  ⚠️ No hay conexión con el proveedor…            (aviso gris)  │
+├────────────────────────────────────────────────────────────────┤
+│ [ ¿Qué deseas consultar?                         ] [ Enviar ]  │  ← entrada + botón
+├────────────────────────────────────────────────────────────────┤
+│ openai · gpt-4o-mini · k=4 · índice: 3 docs / 120 fragmentos   │  ← barra de estado
+└────────────────────────────────────────────────────────────────┘
+```
+
+| Elemento | Función |
+|---|---|
+| **Documentos…** | Abre la ventana *Cargar documentos* (ingesta de una carpeta de PDF). |
+| **Documentos procesados** | Abre la ventana con el detalle de lo ingerido y el botón de limpieza. |
+| **Configuración…** | Abre proveedor LLM, modelo, API key, prompt y k. Al guardar, refresca la barra de estado. |
+| **Registro** | Abre el visor del log para el desarrollador. |
+| **Nueva conversación** | Borra historial y pantalla; **no** borra el índice (es persistente). |
+| Caja de texto | Escribe la pregunta; **Enter** equivale a **Enviar**. Se deshabilita mientras hay una consulta. |
+| **Enviar** | Lanza la consulta RAG en segundo plano. Ignora texto vacío o si ya hay una consulta en curso. |
+| Área de chat | Muestra mensajes "Tú" (azul `#1a5fb4`), "RagChat" (verde `#26a269`) con referencias y latencia, y avisos del sistema/errores (gris `#888`, con ⚠️). Todo texto del usuario/modelo va HTML-escapado. |
+| Barra de estado | `proveedor · modelo · k=N · índice: …`; durante una consulta muestra "Consultando documentos…". |
+
+Estado inicial sin índice: el chat muestra el aviso gris "Aún no hay documentos cargados. Usa **Documentos…** y escribe la ruta de la carpeta con tus PDF." y la barra dice "índice: sin documentos".
+
+#### Ventana 2 — Cargar documentos (`IngestDialog`, modal)
+
+```
+┌─ Cargar documentos ────────────────────────────────────────────┐
+│ Carpeta con los documentos PDF (se incluyen subcarpetas):      │
+│ [ C:\Documentos\PDF                         ] [ Examinar… ]    │
+│ Índice actual: 3 documentos, 120 fragmentos (o "sin índice")   │
+│ [ Iniciar ingesta ] [ Cancelar ]                               │
+│ [████████░░░░░░░░ barra de progreso ░░░░░░░░░░░░]              │
+│ ┌ registro de progreso (solo lectura) ─────────────────────┐   │
+│ │ ✅ manual.pdf: 12 páginas, 40 fragmentos                  │   │
+│ │ ⚠️ Omitido: escaneado.pdf (sin texto)                     │   │
+│ │ Listo: 3 documentos, 30 páginas, 120 fragmentos.          │   │
+│ └──────────────────────────────────────────────────────────┘   │
+└────────────────────────────────────────────────────────────────┘
+```
+
+| Elemento | Función |
+|---|---|
+| Campo de ruta | Carpeta con los PDF; viene prellenado con la última usada (`docs_dir`). |
+| **Examinar…** | Selector nativo de carpeta (`QFileDialog.getExistingDirectory`). |
+| Etiqueta de índice | Informa si ya existe un índice que será reemplazado. |
+| **Iniciar ingesta** | Valida la ruta (vacía → aviso); si ya hay índice pide confirmar el reemplazo; corre la ingesta en un hilo (leer PDF → trocear → embeddings → FAISS). |
+| **Cancelar** | Pide cancelar; se atiende entre PDF/lotes (no es instantáneo). |
+| Barra de progreso | Indeterminada mientras trabaja. |
+| Registro de progreso | Una línea ✅ por documento, ⚠️ por omitido y el resumen final. Es la forma de saber que la ingesta salió bien. |
+| Cierre (X/Esc) | Bloqueado mientras corre la ingesta. |
+
+#### Ventana 3 — Documentos procesados (`DocumentsDialog`, modal)
+
+- **Sin índice:** solo el texto "Aún no hay documentos cargados. Usa 'Documentos…' para ingestar."
+- **Con índice:**
+  1. Resumen (documentos · páginas · fragmentos · carpeta · fecha UTC).
+  2. Tabla de 4 columnas: **Documento**, **Páginas**, **Fragmentos**, **Estado** ("✅ Procesado").
+  3. Si hubo omitidos, bloque "⚠️ Omitidos:" con motivo.
+  4. Botón **Limpiar documentos procesados**: pide confirmación (por defecto **No**); si se acepta, borra el índice (`service.clear_index()`), cierra la ventana y la principal refresca la barra de estado y muestra "Documentos procesados eliminados. Usa **Documentos…** para ingestar desde cero." Si el borrado falla (`OSError`, p. ej. archivo bloqueado) muestra un `QMessageBox.warning` y no cierra.
+
+#### Ventana 4 — Configuración (`SettingsDialog`, modal, formulario)
+
+| Campo | Control | Función |
+|---|---|---|
+| Proveedor LLM | `QComboBox` (openai, groq) | Elige el proveedor; al cambiarlo se actualiza el placeholder del modelo. |
+| Modelo | `QLineEdit` | Nombre del modelo; vacío usa el modelo por defecto del proveedor (visible como placeholder). |
+| API key | `QLineEdit` modo contraseña | Placeholder "Guardada (dejar vacío para conservarla)" o "Pega tu API key". Solo se escribe en Windows Credential Manager si se teclea algo; nunca va a `config.json`. |
+| Prompt | `QComboBox` | Plantillas de `prompts/` (`v1_asistente`, `v2_resumido_directo`, …). |
+| Fragmentos (k) | `QSpinBox` 1–10 | Cuántos fragmentos recupera el buscador por pregunta. |
+| **Guardar** | botón | Valida, guarda `config.json` y la clave; errores en `QMessageBox.warning`. |
+| **Cancelar** | botón | Cierra sin cambios. |
+
+`chunk_size` y `chunk_overlap` no aparecen en la UI (solo en `config.json`).
+
+#### Ventana 5 — Registro de la aplicación (`LogDialog`, para el desarrollador)
+
+```
+┌─ Registro de la aplicación ────────────────────────────────────┐
+│ C:\Users\…\AppData\Local\RagChat\ragchat.log                   │
+│ [ Actualizar ] [ Abrir carpeta ]                               │
+│ ┌ visor de solo lectura (últimos 200 000 bytes) ───────────┐   │
+│ │ 2026-… INFO    TaskThread … ingestion: …                  │   │
+│ └──────────────────────────────────────────────────────────┘   │
+└────────────────────────────────────────────────────────────────┘
+```
+
+| Elemento | Función |
+|---|---|
+| Ruta del log | Indica dónde está `ragchat.log`. |
+| Visor | Muestra las últimas líneas; se autoactualiza cada 2 s y solo hace scroll al final si el usuario ya estaba abajo. |
+| **Actualizar** | Relee el archivo al instante. |
+| **Abrir carpeta** | Abre la carpeta de datos en el Explorador (`os.startfile`). |
+
+#### Diálogos auxiliares (`QMessageBox`)
+- Confirmación de reemplazo de índice (ingesta) y de limpieza (documentos procesados; por defecto "No").
+- Avisos de ruta vacía, errores de configuración y errores de borrado.
+- Cierre de la ventana principal con consulta en curso: informa que debe esperar y cancela el cierre.
+
+#### Flujo de uso esperado (para validar la UI a mano)
+1. Primer arranque → aviso de "sin documentos". 2. **Configuración…** → pegar API key → Guardar. 3. **Documentos…** → elegir carpeta → **Iniciar ingesta** → ver ✅ por documento. 4. **Documentos procesados** → confirmar la tabla. 5. Preguntar → respuesta con referencias y tiempo. 6. **Registro** → ver trazas. 7. **Limpiar documentos procesados** → barra vuelve a "sin documentos".
+
 ---
 
 ## 6. Fases de trabajo (con verificación obligatoria)
